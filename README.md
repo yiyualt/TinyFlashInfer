@@ -10,7 +10,7 @@
 | [PagedAttention](docs/paged_attention.md) | 按块表直接读取 KV Cache、批量 Prefill 和 Decode |
 | [RMSNorm / RoPE](docs/norm_rope.md) | 逐行归一化、Q/K 旋转、融合 Q/K 归一化与旋转 |
 | [GEMM](docs/gemm.md) | 分块矩阵乘法、单行 GEMV、共享输入的 Grouped GEMM |
-| Sampling | Top-K 和 Top-P 采样 |
+| [Sampling](docs/sampling.md) | 温度缩放、Top-K、Top-P 和联合采样 |
 
 ## FlashAttention
 
@@ -18,7 +18,7 @@
 
 本组对照仅在 Prefill 阶段切换 `naive`、`tiny` 和 `default`。Decode 一律使用原模型后端。当前适配全注意力的 Qwen2、Qwen3 稠密模型，要求单线程调度。使用支持 BF16 的 CUDA GPU、PyTorch 及其匹配的 Triton，Transformers 适配版本为 5.15.1。
 
-将 [TinyVllm](https://github.com/yiyualt/TinyInfer-vLLM/tree/a7f0b718ae681d4c60c0094083c02e569038418f) 特性 6 中包含 `generate.py` 的目录加入 `PYTHONPATH`，在本仓库根目录运行正确性测试。没有 CUDA 时跳过 GPU 用例。
+将 [TinyVllm](https://github.com/yiyualt/TinyInfer-vLLM/tree/1752bf65f045400e3aa36ec1964cf69831e643d4) 特性 6 中包含 `generate.py` 的目录加入 `PYTHONPATH`，在本仓库根目录运行正确性测试。没有 CUDA 时跳过 GPU 用例。
 
 ```bash
 export PYTHONPATH="/path/to/kv_pool:${PYTHONPATH}"
@@ -98,5 +98,29 @@ for mode in default tiny grouped; do
         --norm-rope fused --gemm "$mode" --model "$MODEL" --prompt "$PROMPT" \
         --max-batch-size 1 --block-size 16 --num-blocks 2056 \
         --max-new-tokens 128 --warmup 2 --repeats 10
+done
+```
+
+## Sampling
+
+[需求设计](docs/sampling.md) · [采样接口与 PyTorch 对照](tinyflashinfer/sampling.py) · [Triton 内核](tinyflashinfer/sampling_kernel.py) · [TinyVllm 采样接口](https://github.com/yiyualt/TinyInfer-vLLM/commit/1752bf65f045400e3aa36ec1964cf69831e643d4)
+
+使用包含 `sampler` 参数的 TinyVllm 调度器。默认 `--sampling greedy` 继续选最高分的 token。随机采样支持 `torch` 和 `tiny`，两者均用 PyTorch 选择候选并生成随机数，后者用 Triton 融合温度缩放、累计权重计算、Top-P 截断和抽样。
+
+| 采样策略 | 参数 |
+| --- | --- |
+| Top-K | `--top-k 50 --top-p 1` |
+| Top-P | `--top-k 0 --top-p 0.9` |
+| 先 Top-K，再 Top-P | `--top-k 50 --top-p 0.9` |
+
+联合采样示例沿用 Qwen3 的融合 RMSNorm / RoPE、原始 GEMM 和默认 Attention。对照时仅切换采样后端。温度为 0 或 K 为 1 时直接使用贪心解码。
+
+```bash
+for mode in torch tiny; do
+    python -m tinyflashinfer.compare --backend default --decode-backend default \
+        --norm-rope fused --gemm default --sampling "$mode" \
+        --top-k 50 --top-p 0.9 --temperature 0.8 --seed 42 \
+        --model "$MODEL" --prompt "$PROMPT" --max-batch-size 1 \
+        --block-size 16 --num-blocks 2056 --max-new-tokens 128 --warmup 2 --repeats 10
 done
 ```

@@ -2,11 +2,13 @@
 
 import argparse
 import time
+from functools import partial
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .qwen import GEMM_MODES, MODES
+from .sampling import sample
 from .tinyvllm import PrefillModel
 
 
@@ -45,6 +47,13 @@ def main():
     )
     parser.add_argument("--norm-rope", choices=MODES, default="default")
     parser.add_argument("--gemm", choices=GEMM_MODES, default="default")
+    parser.add_argument(
+        "--sampling", choices=("greedy", "torch", "tiny"), default="greedy"
+    )
+    parser.add_argument("--top-k", type=int, default=0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--model", required=True)
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--max-new-tokens", type=int, default=32)
@@ -56,11 +65,17 @@ def main():
     args = parser.parse_args()
     if min(args.max_new_tokens, args.repeats, args.warmup) < 1:
         parser.error("输出长度、预热次数和重复次数必须为正")
+    if args.sampling == "greedy" and (args.top_k, args.top_p, args.temperature) != (
+        0,
+        1.0,
+        1.0,
+    ):
+        parser.error("设置采样参数时请指定 --sampling torch 或 tiny")
     try:
         compare(args)
     except torch.cuda.OutOfMemoryError:
         print(
-            f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} gemm={args.gemm} OOM"
+            f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} gemm={args.gemm} sampling={args.sampling} OOM"
         )
         raise SystemExit(1) from None
 
@@ -72,12 +87,27 @@ def compare(args):
     # PYTHONPATH 指向 TinyVllm 特性 6 所在目录，直接复用原始调度逻辑。
     from generate import Scheduler
 
+    options = {}
+    if args.sampling != "greedy":
+        # 同一进程只创建一次随机数生成器，预热及每轮生成依次使用后续随机数。
+        options["sampler"] = partial(
+            sample,
+            backend=args.sampling,
+            top_k=args.top_k,
+            top_p=args.top_p,
+            temperature=args.temperature,
+            generator=torch.Generator(device="cuda").manual_seed(args.seed),
+        )
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=torch.bfloat16
     ).cuda()
     print(
         f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} gemm={args.gemm} framework={model.config._attn_implementation}"
+    )
+    print(
+        f"sampling={args.sampling} top_k={args.top_k} top_p={args.top_p} "
+        f"temperature={args.temperature} seed={args.seed}"
     )
     scheduler = Scheduler(
         PrefillModel(
@@ -91,6 +121,7 @@ def compare(args):
         args.max_batch_size,
         block_size=args.block_size,
         num_blocks=args.num_blocks,
+        **options,
     )
     # 固定生成长度，让各组执行相同数量的 Decode 步骤。
     scheduler.stop_ids.clear()

@@ -24,10 +24,11 @@ class SequentialScheduler:
 
     def step(self):
         req = self._waiting[0]
-        req.output_ids.append(1)
-        if len(req.output_ids) == req.limit:
+        # TinyVllm 对最后一个 token 直接解码，已完成的请求不再追加历史。
+        if len(req.output_ids) + 1 == req.limit:
             self._waiting.pop(0)
             return {req.request_id: ""}
+        req.output_ids.append(1)
         return {}
 
 

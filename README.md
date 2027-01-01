@@ -7,7 +7,7 @@
 | 特性 | 核心实现 |
 | --- | --- |
 | [FlashAttention](docs/flash_attention.md) | Prefill 前向、分块计算、Online Softmax、Triton 算子融合 |
-| PagedAttention | 按块表直接读取 KV Cache、批量 Prefill 和 Decode |
+| [PagedAttention](docs/paged_attention.md) | 按块表直接读取 KV Cache、批量 Prefill 和 Decode |
 | RMSNorm / RoPE | 优化归一化和旋转位置编码，探索算子融合 |
 | GEMM | 矩阵乘法优化、Grouped GEMM |
 | Sampling | Top-K 和 Top-P 采样 |
@@ -16,7 +16,7 @@
 
 [需求设计](docs/flash_attention.md) · [Naive 与前向接口](tinyflashinfer/attention.py) · [Triton 内核](tinyflashinfer/kernel.py) · [TinyVllm 接入](tinyflashinfer/tinyvllm.py)
 
-仅在 Prefill 阶段切换 `naive`、`tiny` 和 `default`。Decode 一律使用原模型后端。当前适配全注意力的 Qwen2、Qwen3 稠密模型，要求单线程调度。使用支持 BF16 的 CUDA GPU、PyTorch 及其匹配的 Triton，Transformers 适配版本为 5.15.1。
+本组对照仅在 Prefill 阶段切换 `naive`、`tiny` 和 `default`。Decode 一律使用原模型后端。当前适配全注意力的 Qwen2、Qwen3 稠密模型，要求单线程调度。使用支持 BF16 的 CUDA GPU、PyTorch 及其匹配的 Triton，Transformers 适配版本为 5.15.1。
 
 将 [TinyVllm](https://github.com/yiyualt/TinyInfer-vLLM/tree/a7f0b718ae681d4c60c0094083c02e569038418f) 特性 6 中包含 `generate.py` 的目录加入 `PYTHONPATH`，在本仓库根目录运行正确性测试。没有 CUDA 时跳过 GPU 用例。
 
@@ -34,4 +34,22 @@ for backend in naive tiny default; do
 done
 ```
 
-各组预热一轮后计时。固定输出长度，忽略提前结束标记。从请求全部入队开始，记录平均首 token 时延、平均完成时延、总输出 Tokens/s 和 PyTorch 峰值显存（含权重和 KV 池）。计时包含排队，排除模型加载和输入分词。
+各组默认预热一轮后计时。固定输出长度，忽略提前结束标记。从请求全部入队开始，记录平均首 token 时延、平均完成时延、总输出 Tokens/s 和 PyTorch 峰值显存（含权重和 KV 池）。计时包含排队，排除模型加载和输入分词。
+
+## PagedAttention
+
+[需求设计](docs/paged_attention.md) · [块表与前向接口](tinyflashinfer/paged.py) · [分页计算与分段合并](tinyflashinfer/paged_kernel.py) · [TinyVllm 接入](tinyflashinfer/tinyvllm.py)
+
+TinyVllm 第 6 项原先在每层 Decode 时先取出全部历史 K、V，再交给框架计算。分页模式从已上传的槽号中提取块表，每批构建一次。每层写入新 token 后，Triton 直接按块表读取物理页，支持不同长度的请求共用一个批次。
+
+用 `--backend` 选择 Prefill，用 `--decode-backend` 选择 Decode。沿用上面的环境配置，以下示例固定默认 Prefill，只切换 Decode。单条 32,768 token 的输入加 128 token 的输出需要 2,056 个 16 token 的块。
+
+```bash
+for decode in default paged; do
+    python -m tinyflashinfer.compare --backend default --decode-backend "$decode" \
+        --model "$MODEL" --prompt "$PROMPT" --max-batch-size 1 \
+        --block-size 16 --num-blocks 2056 --max-new-tokens 128 --warmup 2 --repeats 10
+done
+```
+
+重点观察 `tpot_ms`，即首 token 之后平均每个输出 token 的耗时。仅生成一个 token 时该值为 `N/A`。要单独测试分页 Prefill，使用 `--backend paged --decode-backend default`。

@@ -22,7 +22,7 @@ def run_batch(scheduler, prompts, new_tokens):
         # TinyVllm 每轮已调用 .tolist()，新 token 已返回 CPU。
         now = time.perf_counter() - start
         for rid in list(pending):
-            if pending[rid].output_ids:
+            if pending[rid].output_ids or rid in completed:
                 first.append(now)
                 del pending[rid]
         finished.extend([now] * len(completed))
@@ -34,7 +34,13 @@ def run_batch(scheduler, prompts, new_tokens):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--backend", required=True, choices=["naive", "tiny", "default"]
+        "--backend",
+        required=True,
+        choices=["naive", "tiny", "default", "paged"],
+        help="Prefill 后端",
+    )
+    parser.add_argument(
+        "--decode-backend", choices=["default", "paged"], default="default"
     )
     parser.add_argument("--model", required=True)
     parser.add_argument("--prompt", action="append", required=True)
@@ -42,14 +48,15 @@ def main():
     parser.add_argument("--max-batch-size", type=int, default=4)
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--num-blocks", type=int, default=1536)
+    parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    if args.max_new_tokens < 1 or args.repeats < 1:
-        parser.error("输出长度和重复次数必须为正")
+    if min(args.max_new_tokens, args.repeats, args.warmup) < 1:
+        parser.error("输出长度、预热次数和重复次数必须为正")
     try:
         compare(args)
     except torch.cuda.OutOfMemoryError:
-        print(f"prefill={args.backend} OOM")
+        print(f"prefill={args.backend} decode={args.decode_backend} OOM")
         raise SystemExit(1) from None
 
 
@@ -64,9 +71,11 @@ def compare(args):
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=torch.bfloat16
     ).cuda()
-    print(f"prefill={args.backend} framework={model.config._attn_implementation}")
+    print(
+        f"prefill={args.backend} decode={args.decode_backend} framework={model.config._attn_implementation}"
+    )
     scheduler = Scheduler(
-        PrefillModel(model, args.backend),
+        PrefillModel(model, args.backend, decode_backend=args.decode_backend),
         tokenizer,
         args.max_batch_size,
         block_size=args.block_size,
@@ -74,7 +83,8 @@ def compare(args):
     )
     # 固定生成长度，让三组执行相同数量的 Decode 步骤。
     scheduler.stop_ids.clear()
-    run_batch(scheduler, args.prompt, args.max_new_tokens)
+    for _ in range(args.warmup):
+        run_batch(scheduler, args.prompt, args.max_new_tokens)
     torch.cuda.reset_peak_memory_stats()
     first, finished, seconds = [], [], 0.0
     for _ in range(args.repeats):
@@ -83,9 +93,14 @@ def compare(args):
         finished.extend(ends)
         seconds += elapsed
     count = len(finished)
+    # 每个请求的首次生成属于 Prefill，其余 token 的时延取平均。
+    tpot = "N/A"
+    if args.max_new_tokens > 1:
+        ms = 1000 * (sum(finished) - sum(first)) / (count * (args.max_new_tokens - 1))
+        tpot = f"{ms:.2f}"
     print(
         f"requests={count} ttft_ms={1000 * sum(first) / count:.2f} "
-        f"e2e_ms={1000 * sum(finished) / count:.2f} "
+        f"tpot_ms={tpot} e2e_ms={1000 * sum(finished) / count:.2f} "
         f"tokens/s={count * args.max_new_tokens / seconds:.2f} "
         f"peak_GiB={torch.cuda.max_memory_allocated() / 1024**3:.3f}"
     )

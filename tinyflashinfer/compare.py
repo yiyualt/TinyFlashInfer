@@ -6,6 +6,7 @@ import time
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from .qwen import MODES
 from .tinyvllm import PrefillModel
 
 
@@ -42,6 +43,7 @@ def main():
     parser.add_argument(
         "--decode-backend", choices=["default", "paged"], default="default"
     )
+    parser.add_argument("--norm-rope", choices=MODES, default="default")
     parser.add_argument("--model", required=True)
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--max-new-tokens", type=int, default=32)
@@ -56,13 +58,15 @@ def main():
     try:
         compare(args)
     except torch.cuda.OutOfMemoryError:
-        print(f"prefill={args.backend} decode={args.decode_backend} OOM")
+        print(
+            f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} OOM"
+        )
         raise SystemExit(1) from None
 
 
 def compare(args):
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-        raise SystemExit("三组对照需要支持 BF16 的 CUDA GPU")
+        raise SystemExit("各组对照需要支持 BF16 的 CUDA GPU")
 
     # PYTHONPATH 指向 TinyVllm 特性 6 所在目录，直接复用原始调度逻辑。
     from generate import Scheduler
@@ -72,16 +76,21 @@ def compare(args):
         args.model, dtype=torch.bfloat16
     ).cuda()
     print(
-        f"prefill={args.backend} decode={args.decode_backend} framework={model.config._attn_implementation}"
+        f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} framework={model.config._attn_implementation}"
     )
     scheduler = Scheduler(
-        PrefillModel(model, args.backend, decode_backend=args.decode_backend),
+        PrefillModel(
+            model,
+            args.backend,
+            decode_backend=args.decode_backend,
+            norm_rope=args.norm_rope,
+        ),
         tokenizer,
         args.max_batch_size,
         block_size=args.block_size,
         num_blocks=args.num_blocks,
     )
-    # 固定生成长度，让三组执行相同数量的 Decode 步骤。
+    # 固定生成长度，让各组执行相同数量的 Decode 步骤。
     scheduler.stop_ids.clear()
     for _ in range(args.warmup):
         run_batch(scheduler, args.prompt, args.max_new_tokens)

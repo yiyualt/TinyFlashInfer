@@ -8,7 +8,7 @@
 | --- | --- |
 | [FlashAttention](docs/flash_attention.md) | Prefill 前向、分块计算、Online Softmax、Triton 算子融合 |
 | [PagedAttention](docs/paged_attention.md) | 按块表直接读取 KV Cache、批量 Prefill 和 Decode |
-| RMSNorm / RoPE | 优化归一化和旋转位置编码，探索算子融合 |
+| [RMSNorm / RoPE](docs/norm_rope.md) | 逐行归一化、Q/K 旋转、融合 Q/K 归一化与旋转 |
 | GEMM | 矩阵乘法优化、Grouped GEMM |
 | Sampling | Top-K 和 Top-P 采样 |
 
@@ -53,3 +53,27 @@ done
 ```
 
 重点观察 `tpot_ms`，即首 token 之后平均每个输出 token 的耗时。仅生成一个 token 时该值为 `N/A`。要单独测试分页 Prefill，使用 `--backend paged --decode-backend default`。
+
+## RMSNorm / RoPE
+
+[需求设计](docs/norm_rope.md) · [前向接口](tinyflashinfer/norm_rope.py) · [Triton 内核](tinyflashinfer/norm_rope_kernel.py) · [Qwen 接入](tinyflashinfer/qwen.py)
+
+通过 `--norm-rope` 同时控制 Prefill 和 Decode 中的归一化与旋转位置编码。默认沿用模型原始实现。以下五组固定使用相同的 Attention 后端。
+
+| 模式 | RMSNorm | RoPE |
+| --- | --- | --- |
+| `default` | 原始 | 原始 |
+| `rmsnorm` | Triton | 原始 |
+| `rope` | 原始 | Triton 同时旋转 Q、K |
+| `separate` | Triton | Triton 单独执行旋转 |
+| `fused` | Triton | 将 Q、K 的逐头归一化和旋转合并到一次内核调用 |
+
+使用 Qwen3 运行以下对照。Qwen2 没有 Q/K 归一化，跳过 `fused`。
+
+```bash
+for mode in default rmsnorm rope separate fused; do
+    python -m tinyflashinfer.compare --backend default --decode-backend default \
+        --norm-rope "$mode" --model "$MODEL" --prompt "$PROMPT" --max-batch-size 1 \
+        --block-size 16 --num-blocks 2056 --max-new-tokens 128 --warmup 2 --repeats 10
+done
+```

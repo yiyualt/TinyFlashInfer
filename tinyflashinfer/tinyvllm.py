@@ -6,6 +6,7 @@ from transformers.cache_utils import Cache
 
 from .attention import flash_attention, naive_attention
 from .paged import page_table, paged_attention
+from .qwen import adapt_qwen
 
 
 def _interface(operator):
@@ -58,22 +59,29 @@ class PagedCache(Cache):
 class PrefillModel(nn.Module):
     """复用同一份模型权重。默认 Decode 仍走加载时的框架后端。"""
 
-    def __init__(self, model, backend, *, decode_backend="default"):
+    def __init__(
+        self, model, backend, *, decode_backend="default", norm_rope="default"
+    ):
         super().__init__()
         if backend not in ("default", "naive", "tiny", "paged"):
             raise ValueError("backend 必须为 default、naive、tiny 或 paged")
         if decode_backend not in ("default", "paged"):
             raise ValueError("decode_backend 必须为 default 或 paged")
-        self.model = model
         self.backend = backend
         self.decode_backend = decode_backend
-        self.config = model.config
-        self.generation_config = model.generation_config
-        if backend != "default" or decode_backend != "default":
-            if self.config.model_type not in ("qwen2", "qwen3"):
+        if (
+            backend != "default"
+            or decode_backend != "default"
+            or norm_rope != "default"
+        ):
+            if model.config.model_type not in ("qwen2", "qwen3"):
                 raise ValueError("当前接入支持 Qwen2 和 Qwen3 稠密模型")
-            if any(kind != "full_attention" for kind in self.config.layer_types):
+            if any(kind != "full_attention" for kind in model.config.layer_types):
                 raise ValueError("当前不支持滑动窗口或混合注意力层")
+
+        self.model = adapt_qwen(model, norm_rope)
+        self.config = self.model.config
+        self.generation_config = self.model.generation_config
 
     def forward(self, *, past_key_values, attention_mask, **kwargs):
         mode = self.backend if past_key_values.prefill else self.decode_backend

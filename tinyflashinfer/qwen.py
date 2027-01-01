@@ -5,9 +5,26 @@ from types import MethodType
 
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from .gemm import gemm, grouped_gemm
 from .norm_rope import apply_rope, rms_norm
 
+GEMM_MODES = ("default", "tiny", "grouped")
 MODES = ("default", "rmsnorm", "rope", "separate", "fused")
+
+
+def _linear_forward(self, input):
+    return gemm(input, self.weight, self.bias)
+
+
+def _project(x, *layers):
+    return grouped_gemm(
+        x, [layer.weight for layer in layers], [layer.bias for layer in layers]
+    )
+
+
+def _mlp_forward(self, x):
+    gate, up = _project(x, self.gate_proj, self.up_proj)
+    return self.down_proj(self.act_fn(gate) * up)
 
 
 def _norm_forward(self, hidden_states):
@@ -22,11 +39,15 @@ def _attention_forward(
     past_key_values=None,
     **kwargs,
 ):
-    # Transformers 5.15.1。只替换投影之后、写 KV 之前的 Q/K 处理。
+    # 两个特性独立选择。分组投影仍返回连续的 Q、K、V，保留相同的头布局。
     shape = (*hidden_states.shape[:-1], -1, self.head_dim)
-    q = self.q_proj(hidden_states).view(shape)
-    k = self.k_proj(hidden_states).view(shape)
-    v = self.v_proj(hidden_states).view(shape).transpose(1, 2)
+    if self.group_qkv:
+        q, k, v = _project(hidden_states, self.q_proj, self.k_proj, self.v_proj)
+    else:
+        q = self.q_proj(hidden_states)
+        k = self.k_proj(hidden_states)
+        v = self.v_proj(hidden_states)
+    q, k, v = q.view(shape), k.view(shape), v.view(shape).transpose(1, 2)
     weights = {}
     if hasattr(self, "q_norm"):
         if self.fuse_qk_norm:
@@ -37,8 +58,13 @@ def _attention_forward(
             }
         else:
             q, k = self.q_norm(q), self.k_norm(k)
-    q, k = apply_rope(q, k, *position_embeddings, **weights)
-    q, k = q.transpose(1, 2), k.transpose(1, 2)
+    if self.original_rope is None:
+        q, k = apply_rope(q, k, *position_embeddings, **weights)
+        q, k = q.transpose(1, 2), k.transpose(1, 2)
+    else:
+        q, k = self.original_rope(
+            q.transpose(1, 2), k.transpose(1, 2), *position_embeddings
+        )
     if past_key_values is not None:
         k, v = past_key_values.update(k, v, self.layer_idx)
 
@@ -59,17 +85,25 @@ def _attention_forward(
     return self.o_proj(out.reshape(*hidden_states.shape[:-1], -1).contiguous()), scores
 
 
-def adapt_qwen(model, mode):
+def adapt_qwen(model, mode, gemm_mode="default"):
     if mode not in MODES:
         raise ValueError(f"未知 RMSNorm / RoPE 模式 {mode}")
-    if mode == "default":
+    if gemm_mode not in GEMM_MODES:
+        raise ValueError(f"未知 GEMM 模式 {gemm_mode}")
+    if mode == gemm_mode == "default":
         return model
     if model.training:
         raise ValueError("仅支持推理，请先调用 model.eval()")
     if model.config.model_type == "qwen3":
-        from transformers.models.qwen3.modeling_qwen3 import eager_attention_forward
+        from transformers.models.qwen3.modeling_qwen3 import (
+            apply_rotary_pos_emb,
+            eager_attention_forward,
+        )
     elif model.config.model_type == "qwen2":
-        from transformers.models.qwen2.modeling_qwen2 import eager_attention_forward
+        from transformers.models.qwen2.modeling_qwen2 import (
+            apply_rotary_pos_emb,
+            eager_attention_forward,
+        )
 
         if mode == "fused":
             raise ValueError("Qwen2 没有 Q/K RMSNorm，请用 separate")
@@ -89,11 +123,26 @@ def adapt_qwen(model, mode):
                 norms.extend((attn.q_norm, attn.k_norm))
             elif attn.q_norm.variance_epsilon != attn.k_norm.variance_epsilon:
                 raise ValueError("融合模式要求 Q、K 的 eps 相同")
-        if mode != "rmsnorm":
+        grouped = gemm_mode == "grouped"
+        if gemm_mode != "default":
+            mlp = layer.mlp
+            projections = [attn.o_proj, mlp.down_proj]
+            if grouped:
+                mlp.forward = MethodType(_mlp_forward, mlp)
+            else:
+                projections.extend(
+                    (attn.q_proj, attn.k_proj, attn.v_proj, mlp.gate_proj, mlp.up_proj)
+                )
+            for proj in projections:
+                proj.forward = MethodType(_linear_forward, proj)
+        tiny_rope = mode in ("rope", "separate", "fused")
+        if tiny_rope or grouped:
+            attn.original_rope = None if tiny_rope else apply_rotary_pos_emb
+            attn.group_qkv = grouped
             attn.fuse_qk_norm = mode == "fused"
             attn.eager_forward = eager_attention_forward
             attn.forward = MethodType(_attention_forward, attn)
-    if mode != "rope":
+    if mode in ("rmsnorm", "separate", "fused"):
         for norm in norms:
             norm.forward = MethodType(_norm_forward, norm)
     return adapted

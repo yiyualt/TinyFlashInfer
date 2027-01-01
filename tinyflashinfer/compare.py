@@ -6,7 +6,7 @@ import time
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .qwen import MODES
+from .qwen import GEMM_MODES, MODES
 from .tinyvllm import PrefillModel
 
 
@@ -44,6 +44,7 @@ def main():
         "--decode-backend", choices=["default", "paged"], default="default"
     )
     parser.add_argument("--norm-rope", choices=MODES, default="default")
+    parser.add_argument("--gemm", choices=GEMM_MODES, default="default")
     parser.add_argument("--model", required=True)
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--max-new-tokens", type=int, default=32)
@@ -59,7 +60,7 @@ def main():
         compare(args)
     except torch.cuda.OutOfMemoryError:
         print(
-            f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} OOM"
+            f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} gemm={args.gemm} OOM"
         )
         raise SystemExit(1) from None
 
@@ -76,7 +77,7 @@ def compare(args):
         args.model, dtype=torch.bfloat16
     ).cuda()
     print(
-        f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} framework={model.config._attn_implementation}"
+        f"prefill={args.backend} decode={args.decode_backend} norm_rope={args.norm_rope} gemm={args.gemm} framework={model.config._attn_implementation}"
     )
     scheduler = Scheduler(
         PrefillModel(
@@ -84,6 +85,7 @@ def compare(args):
             args.backend,
             decode_backend=args.decode_backend,
             norm_rope=args.norm_rope,
+            gemm=args.gemm,
         ),
         tokenizer,
         args.max_batch_size,

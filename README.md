@@ -9,7 +9,7 @@
 | [FlashAttention](docs/flash_attention.md) | Prefill 前向、分块计算、Online Softmax、Triton 算子融合 |
 | [PagedAttention](docs/paged_attention.md) | 按块表直接读取 KV Cache、批量 Prefill 和 Decode |
 | [RMSNorm / RoPE](docs/norm_rope.md) | 逐行归一化、Q/K 旋转、融合 Q/K 归一化与旋转 |
-| GEMM | 矩阵乘法优化、Grouped GEMM |
+| [GEMM](docs/gemm.md) | 分块矩阵乘法、单行 GEMV、共享输入的 Grouped GEMM |
 | Sampling | Top-K 和 Top-P 采样 |
 
 ## FlashAttention
@@ -75,5 +75,28 @@ for mode in default rmsnorm rope separate fused; do
     python -m tinyflashinfer.compare --backend default --decode-backend default \
         --norm-rope "$mode" --model "$MODEL" --prompt "$PROMPT" --max-batch-size 1 \
         --block-size 16 --num-blocks 2056 --max-new-tokens 128 --warmup 2 --repeats 10
+done
+```
+
+## GEMM
+
+[需求设计](docs/gemm.md) · [线性投影接口](tinyflashinfer/gemm.py) · [Triton 内核](tinyflashinfer/gemm_kernel.py) · [Qwen 接入](tinyflashinfer/qwen.py)
+
+`--gemm` 同时控制 Prefill 和 Decode 中每层的 7 个线性投影。词表输出层保持原样。
+
+| 模式 | 线性投影 |
+| --- | --- |
+| `default` | PyTorch 原始线性层 |
+| `tiny` | 逐个执行 Triton 投影 |
+| `grouped` | Q/K/V 一组，Gate/Up 一组，O 和 Down 各自执行 |
+
+对照时使用 Qwen3，三组均开启上一项的 RMSNorm 与 RoPE 融合。若使用 Qwen2，将 `--norm-rope` 设为 `separate` 或 `default`。
+
+```bash
+for mode in default tiny grouped; do
+    python -m tinyflashinfer.compare --backend default --decode-backend default \
+        --norm-rope fused --gemm "$mode" --model "$MODEL" --prompt "$PROMPT" \
+        --max-batch-size 1 --block-size 16 --num-blocks 2056 \
+        --max-new-tokens 128 --warmup 2 --repeats 10
 done
 ```

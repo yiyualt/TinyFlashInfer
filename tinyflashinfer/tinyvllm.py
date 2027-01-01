@@ -60,7 +60,13 @@ class PrefillModel(nn.Module):
     """复用同一份模型权重。默认 Decode 仍走加载时的框架后端。"""
 
     def __init__(
-        self, model, backend, *, decode_backend="default", norm_rope="default"
+        self,
+        model,
+        backend,
+        *,
+        decode_backend="default",
+        norm_rope="default",
+        gemm="default",
     ):
         super().__init__()
         if backend not in ("default", "naive", "tiny", "paged"):
@@ -73,13 +79,14 @@ class PrefillModel(nn.Module):
             backend != "default"
             or decode_backend != "default"
             or norm_rope != "default"
+            or gemm != "default"
         ):
             if model.config.model_type not in ("qwen2", "qwen3"):
                 raise ValueError("当前接入支持 Qwen2 和 Qwen3 稠密模型")
             if any(kind != "full_attention" for kind in model.config.layer_types):
                 raise ValueError("当前不支持滑动窗口或混合注意力层")
 
-        self.model = adapt_qwen(model, norm_rope)
+        self.model = adapt_qwen(model, norm_rope, gemm)
         self.config = self.model.config
         self.generation_config = self.model.generation_config
 
